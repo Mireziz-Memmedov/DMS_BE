@@ -4,7 +4,8 @@ from django.utils import timezone
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncWebsocketConsumer
 
-from .models import Conversation, Message
+from .models import Conversation, Message, MessageReceipt
+from .views import _create_message_record
 
 
 class ChatConsumer(AsyncWebsocketConsumer):
@@ -33,7 +34,7 @@ class ChatConsumer(AsyncWebsocketConsumer):
             self.channel_name,
         )
 
-        await self.accept()
+        await self.accept(subprotocol="jwt")
 
         await self.update_last_seen()
 
@@ -77,6 +78,17 @@ class ChatConsumer(AsyncWebsocketConsumer):
 
             return
 
+        if message_type == "typing":
+            await self.channel_layer.group_send(
+                self.room_group_name,
+                {
+                    "type": "typing_status",
+                    "user_id": self.user.id,
+                    "is_typing": bool(data.get("is_typing")),
+                },
+            )
+            return
+
         # =====================================================
         # CHAT MESSAGE
         # =====================================================
@@ -97,29 +109,27 @@ class ChatConsumer(AsyncWebsocketConsumer):
         client_id = data.get("client_id")
 
         if client_id is not None:
+            if not isinstance(client_id, str):
+                return
+            client_id = client_id.strip()
+            if not client_id or len(client_id) > 100:
+                return
 
-            client_id = str(client_id).strip()
-
-            if not client_id:
-                client_id = None
-
-        message = await self.create_message(
+        message, created, matches = await self.create_message(
             message_text,
             client_id,
         )
 
-        if message is None:
+        if message is None or not matches:
             return
 
         await self.update_last_seen()
 
-        await self.channel_layer.group_send(
-            self.room_group_name,
-            {
-                "type": "chat_message",
-                "message": message,
-            },
-        )
+        event = {"type": "chat_message", "message": message}
+        if created:
+            await self.channel_layer.group_send(self.room_group_name, event)
+        else:
+            await self.send(text_data=json.dumps({"message": message}))
 
     # =========================================================
     # CHAT MESSAGE EVENT
@@ -127,11 +137,77 @@ class ChatConsumer(AsyncWebsocketConsumer):
 
     async def chat_message(self, event):
 
+        message = event["message"]
+        sender = message.get("sender") or {}
+        changed = False
+        if sender.get("id") != self.user.id:
+            changed = await self.mark_delivered(message.get("id"))
+
         await self.send(
             text_data=json.dumps(
                 {
                     "message": event["message"],
                 }
+            )
+        )
+        if changed:
+            await self.channel_layer.group_send(
+                self.room_group_name,
+                {
+                    "type": "message_status",
+                    "message_id": message.get("id"),
+                    "status": "delivered",
+                    "user_id": self.user.id,
+                },
+            )
+
+    async def message_status(self, event):
+        await self.send(
+            text_data=json.dumps(
+                {
+                    "type": "message_status",
+                    "message_id": event["message_id"],
+                    "status": event["status"],
+                    "user_id": event["user_id"],
+                }
+            )
+        )
+
+    async def typing_status(self, event):
+        if event["user_id"] != self.user.id:
+            await self.send(
+                text_data=json.dumps(
+                    {
+                        "type": "typing",
+                        "user_id": event["user_id"],
+                        "is_typing": event["is_typing"],
+                    }
+                )
+            )
+
+    async def message_reactions(self, event):
+        await self.send(
+            text_data=json.dumps(
+                {
+                    "type": "message_reactions",
+                    "message_id": event["message_id"],
+                    "reactions": event["reactions"],
+                }
+            )
+        )
+
+    async def message_hidden(self, event):
+        if event["user_id"] == self.user.id:
+            await self.send(
+                text_data=json.dumps(
+                    {"type": "message_hidden", "message_id": event["message_id"]}
+                )
+            )
+
+    async def message_deleted(self, event):
+        await self.send(
+            text_data=json.dumps(
+                {"type": "message_deleted", "message": event["message"]}
             )
         )
 
@@ -173,40 +249,36 @@ class ChatConsumer(AsyncWebsocketConsumer):
 
         user = self.scope["user"]
 
-        # =====================================================
-        # IDEMPOTENCY
-        # =====================================================
-
-        if client_id:
-
-            existing_message = (
-                Message.objects.select_related("sender")
-                .filter(
-                    conversation=conversation,
-                    sender=user,
-                    client_id=client_id,
-                )
-                .first()
-            )
-
-            if existing_message:
-
-                return self.serialize_message(existing_message)
-
-        # =====================================================
-        # CREATE MESSAGE
-        # =====================================================
-
-        message = Message.objects.create(
-            conversation=conversation,
-            sender=user,
-            content=content,
+        message, created, matches = _create_message_record(
+            conversation,
+            user,
+            content,
             client_id=client_id,
         )
+        if not message:
+            return None, created, matches
+        return self.serialize_message(message), created, matches
 
-        conversation.save()
-
-        return self.serialize_message(message)
+    @database_sync_to_async
+    def mark_delivered(self, message_id):
+        if not message_id:
+            return False
+        message = Message.objects.filter(
+            pk=message_id,
+            conversation_id=self.conversation_id,
+            conversation__participants=self.user,
+        ).exclude(sender=self.user).first()
+        if not message:
+            return False
+        receipt, _ = MessageReceipt.objects.get_or_create(
+            message=message,
+            user=self.user,
+        )
+        if receipt.delivered_at:
+            return False
+        receipt.delivered_at = timezone.now()
+        receipt.save(update_fields=["delivered_at"])
+        return True
 
     # =========================================================
     # SERIALIZE MESSAGE
@@ -233,4 +305,7 @@ class ChatConsumer(AsyncWebsocketConsumer):
             "message_type": message.message_type,
             "call_duration": message.call_duration,
             "created_at": message.created_at.isoformat(),
+            "deleted_for_everyone": message.deleted_for_everyone,
+            "delivery_status": "sent",
+            "reactions": [],
         }

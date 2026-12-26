@@ -1,7 +1,7 @@
 from django.utils import timezone
 from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
-from .models import User, Conversation, Message
+from .models import User, Conversation, Message, MessageReaction
 
 
 class LoginSerializer(TokenObtainPairSerializer):
@@ -66,6 +66,8 @@ class UserSerializer(serializers.ModelSerializer):
 class MessageSerializer(serializers.ModelSerializer):
 
     sender = UserSerializer(read_only=True)
+    delivery_status = serializers.SerializerMethodField()
+    reactions = serializers.SerializerMethodField()
 
     class Meta:
         model = Message
@@ -79,7 +81,51 @@ class MessageSerializer(serializers.ModelSerializer):
             "message_type",
             "call_duration",
             "created_at",
+            "deleted_for_everyone",
+            "delivery_status",
+            "reactions",
         ]
+
+    def get_delivery_status(self, obj):
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+
+        if not user or not user.is_authenticated:
+            return "sent"
+
+        receipts = list(obj.receipts.all())
+        if obj.sender_id == user.id:
+            if not receipts:
+                return "read"
+            if all(receipt.read_at for receipt in receipts):
+                return "read"
+            if all(receipt.delivered_at for receipt in receipts):
+                return "delivered"
+            return "sent"
+
+        receipt = next((item for item in receipts if item.user_id == user.id), None)
+        if receipt and receipt.read_at:
+            return "read"
+        if receipt and receipt.delivered_at:
+            return "delivered"
+        return "sent"
+
+    def get_reactions(self, obj):
+        request = self.context.get("request")
+        user_id = getattr(getattr(request, "user", None), "id", None)
+        result = []
+        for emoji in obj.reactions.values_list("emoji", flat=True).distinct():
+            reactions = obj.reactions.filter(emoji=emoji)
+            result.append(
+                {
+                    "emoji": emoji,
+                    "count": reactions.count(),
+                    "reacted_by_me": bool(
+                        user_id and reactions.filter(user_id=user_id).exists()
+                    ),
+                }
+            )
+        return result
 
 
 class ConversationSerializer(serializers.ModelSerializer):
@@ -87,6 +133,7 @@ class ConversationSerializer(serializers.ModelSerializer):
     participants = UserSerializer(many=True, read_only=True)
 
     last_message = serializers.SerializerMethodField()
+    is_muted = serializers.SerializerMethodField()
 
     class Meta:
         model = Conversation
@@ -96,12 +143,24 @@ class ConversationSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
             "last_message",
+            "is_muted",
         ]
 
+    def get_is_muted(self, obj):
+        request = self.context.get("request")
+        if not request or not request.user.is_authenticated:
+            return False
+        state = obj.user_states.filter(user=request.user).only("is_muted").first()
+        return bool(state and state.is_muted)
+
     def get_last_message(self, obj):
-        message = obj.messages.order_by("-created_at").first()
+        request = self.context.get("request")
+        messages = obj.messages.all()
+        if request and request.user.is_authenticated:
+            messages = messages.exclude(hidden_for_users__user=request.user)
+        message = messages.order_by("-created_at", "-id").first()
 
         if not message:
             return None
 
-        return MessageSerializer(message).data
+        return MessageSerializer(message, context=self.context).data
