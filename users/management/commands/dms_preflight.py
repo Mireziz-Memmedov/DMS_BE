@@ -84,4 +84,16 @@ class Command(BaseCommand):
             with Redis.from_url(settings.REDIS_URL, socket_connect_timeout=4, socket_timeout=4) as client:
                 if not client.ping():
                     raise CommandError("Redis PING failed.")
-            self.stdout.write("Redis PING OK")
+                try:
+                    clients = client.info("clients")
+                except Exception:
+                    clients = {}
+            if clients:
+                self.stdout.write(
+                    "Redis PING OK. Clients: "
+                    f"{clients.get('connected_clients', 'unknown')} / "
+                    f"{clients.get('maxclients', 'unknown')}; "
+                    f"blocked: {clients.get('blocked_clients', 'unknown')}"
+                )
+            else:
+                self.stdout.write("Redis PING OK. Client count unavailable.")

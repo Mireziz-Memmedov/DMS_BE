@@ -121,7 +121,10 @@ DATABASES = {
 }
 
 REST_FRAMEWORK = {
-    "DEFAULT_THROTTLE_CLASSES": ["rest_framework.throttling.UserRateThrottle","rest_framework.throttling.ScopedRateThrottle"],
+    "DEFAULT_THROTTLE_CLASSES": [
+        "users.throttling.ResilientUserRateThrottle",
+        "users.throttling.ResilientScopedRateThrottle",
+    ],
     "DEFAULT_THROTTLE_RATES": {"user":"450/min","login":"10/min","refresh":"30/min"},
     "DEFAULT_RENDERER_CLASSES": ("rest_framework.renderers.JSONRenderer",),
     "DEFAULT_PARSER_CLASSES": (
@@ -193,12 +196,35 @@ cloudinary.config(
 
 AUTH_USER_MODEL = "users.User"
 
+def _bounded_int(name, default, minimum=1, maximum=128):
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(value, maximum))
+
+
 REDIS_URL = os.getenv("REDIS_URL")
-if REDIS_URL:
+# Optional split URLs preserve the REDIS_URL contract while allowing cache and
+# Channels to be isolated later. Without them, both use independent bounded
+# pools on the existing Redis service.
+REDIS_CACHE_URL = os.getenv("REDIS_CACHE_URL") or REDIS_URL
+REDIS_CHANNELS_URL = os.getenv("REDIS_CHANNELS_URL") or REDIS_URL
+REDIS_CACHE_MAX_CONNECTIONS = _bounded_int("REDIS_CACHE_MAX_CONNECTIONS", 4, maximum=32)
+REDIS_CHANNELS_MAX_CONNECTIONS = _bounded_int("REDIS_CHANNELS_MAX_CONNECTIONS", 8, maximum=32)
+REDIS_CACHE_BLOCKING_TIMEOUT = _bounded_int("REDIS_CACHE_BLOCKING_TIMEOUT", 1, maximum=30)
+REDIS_CHANNELS_SOCKET_TIMEOUT = _bounded_int("REDIS_CHANNELS_SOCKET_TIMEOUT", 15, maximum=60)
+
+if REDIS_CHANNELS_URL:
     CHANNEL_LAYERS = {
         "default": {
             "BACKEND": "channels_redis.core.RedisChannelLayer",
-            "CONFIG": {"hosts": [{"address": REDIS_URL, "socket_connect_timeout": 4,
+            "CONFIG": {"hosts": [{"address": REDIS_CHANNELS_URL,
+                                  "max_connections": REDIS_CHANNELS_MAX_CONNECTIONS,
+                                  "socket_connect_timeout": 4,
+                                  # Channels uses a 5-second blocking receive;
+                                  # keep the client read timeout above it.
+                                  "socket_timeout": REDIS_CHANNELS_SOCKET_TIMEOUT,
                                   "health_check_interval": 30}],
                        "prefix": "dms:channels", "group_expiry": 86400},
         },
@@ -218,5 +244,31 @@ SECURE_CONTENT_TYPE_NOSNIFF = True
 SECURE_REFERRER_POLICY = "same-origin"
 SIMPLE_JWT = {"ACCESS_TOKEN_LIFETIME": timedelta(minutes=10), "REFRESH_TOKEN_LIFETIME": timedelta(days=7)}
 ALLOW_LEGACY_WS_QUERY = os.environ.get("DMS_LEGACY_WS_QUERY") == "1"
-if REDIS_URL:
-    CACHES = {"default": {"BACKEND": "django.core.cache.backends.redis.RedisCache", "LOCATION": REDIS_URL, "KEY_PREFIX":"dms", "OPTIONS":{"socket_connect_timeout":4, "socket_timeout":4}}}
+
+# The fallback is process-local and opens no Redis connection. It preserves a
+# login rate limit during a Redis outage; it is not used for normal cache data.
+CACHES = {
+    "default": {
+        "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+        "LOCATION": "dms-default-fallback",
+    },
+    "throttle_fallback": {
+        "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+        "LOCATION": "dms-throttle-fallback",
+        "OPTIONS": {"MAX_ENTRIES": 10000},
+    },
+}
+if REDIS_CACHE_URL:
+    CACHES["default"] = {
+        "BACKEND": "django.core.cache.backends.redis.RedisCache",
+        "LOCATION": REDIS_CACHE_URL,
+        "KEY_PREFIX": "dms",
+        "OPTIONS": {
+            "pool_class": "redis.BlockingConnectionPool",
+            "max_connections": REDIS_CACHE_MAX_CONNECTIONS,
+            "timeout": REDIS_CACHE_BLOCKING_TIMEOUT,
+            "socket_connect_timeout": 4,
+            "socket_timeout": 4,
+            "health_check_interval": 30,
+        },
+    }

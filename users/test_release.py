@@ -1,13 +1,15 @@
 from asgiref.sync import async_to_sync, sync_to_async
 from channels.testing import WebsocketCommunicator
-from django.core.cache import cache
+from django.core.cache import cache, caches
 from django.test import TransactionTestCase
 from rest_framework.test import APIClient
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from redis.exceptions import ConnectionError as RedisConnectionError
 from dms.asgi import application
 from .models import User, PushDevice, UserNotificationPreference
 from .push import notify_user
 from .serializers import LoginSerializer
+from .throttling import ResilientScopedRateThrottle, ResilientUserRateThrottle
 
 
 class ReleaseTests(TransactionTestCase):
@@ -48,6 +50,65 @@ class ReleaseTests(TransactionTestCase):
         self.assertEqual(self.client.post("/api/login/",[1],format="json").status_code,400)
         self.assertFalse(self.client.options("/api/login/",HTTP_ORIGIN="https://invalid.example",
             HTTP_ACCESS_CONTROL_REQUEST_METHOD="POST").has_header("Access-Control-Allow-Origin"))
+
+    def test_login_success_and_wrong_password_statuses(self):
+        User.objects.create_user(username="login-user", password="Valid-password-123!")
+        self.assertEqual(
+            self.client.post(
+                "/api/login/",
+                {"username": "login-user", "password": "Valid-password-123!"},
+                format="json",
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/login/",
+                {"username": "login-user", "password": "wrong-password"},
+                format="json",
+            ).status_code,
+            401,
+        )
+
+    def test_login_survives_redis_client_limit_and_keeps_local_rate_limit(self):
+        failing_cache = Mock()
+        failing_cache.get.side_effect = RedisConnectionError("max number of clients reached")
+        fallback = caches["throttle_fallback"]
+        fallback.clear()
+
+        with patch.object(ResilientUserRateThrottle, "cache", failing_cache), \
+                patch.object(ResilientScopedRateThrottle, "cache", failing_cache):
+            responses = [
+                self.client.post(
+                    "/api/login/",
+                    {"username": "qa-user", "password": "wrong-password"},
+                    format="json",
+                )
+                for _ in range(10)
+            ]
+            self.assertTrue(all(response.status_code == 401 for response in responses))
+            self.assertEqual(
+                self.client.post(
+                    "/api/login/",
+                    {"username": "qa-user", "password": "wrong-password"},
+                    format="json",
+                ).status_code,
+                429,
+            )
+
+    def test_login_survives_redis_unavailable(self):
+        failing_cache = Mock()
+        failing_cache.get.side_effect = RedisConnectionError("connection refused")
+        caches["throttle_fallback"].clear()
+
+        with patch.object(ResilientUserRateThrottle, "cache", failing_cache), \
+                patch.object(ResilientScopedRateThrottle, "cache", failing_cache):
+            response = self.client.post(
+                "/api/login/",
+                {"username": "qa-user", "password": "wrong-password"},
+                format="json",
+            )
+        self.assertEqual(response.status_code, 401)
 
     def test_throttle(self):
         for _ in range(10):

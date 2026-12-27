@@ -7,7 +7,16 @@ Bu sənəd lokal yoxlamaların nəticəsini və production dəyişikliklərində
 - Render servisi `DMS_BE` `main` branch-dan işləyir və ASGI üçün `daphne -b 0.0.0.0 -p $PORT dms.asgi:application` start command istifadə edir.
 - Render-də pre-deploy migration command hazırda boşdur. Bu səbəbdən GitHub push-u özü database migration icra etmir.
 - `SECRET_KEY` kod tərəfindən məcburi oxunur. Dəyər yoxdursa startup qəsdən dayanır.
-- `REDIS_URL` verilərsə Channels və cache Redis-ə keçir. Verilməzsə lokal fallback işləyir. Çoxsaylı production worker-lər üçün Redis bağlantısı ayrıca təsdiqlənməlidir.
+- `REDIS_URL` verilərsə Channels və cache Redis-ə keçir. Verilməzsə lokal fallback işləyir.
+- Cache və Channels üçün hovuzlar ayrıca limitlənir (`REDIS_CACHE_MAX_CONNECTIONS` default 4,
+  `REDIS_CHANNELS_MAX_CONNECTIONS` default 8). İstəyə görə `REDIS_CACHE_URL` və
+  `REDIS_CHANNELS_URL` ilə iki ayrı Redis endpoint-i verilə bilər; mövcud `REDIS_URL`
+  dəyişəni geriyə uyğun olaraq qalır.
+- Bir Daphne prosesi üçün tətbiqin maksimum hovuz büdcəsi default olaraq 12 client-dir;
+  çoxsaylı Render instance-larında bu rəqəm instance sayı ilə vurulmalı və Redis planının
+  `maxclients` limitinin altında saxlanmalıdır.
+- `dms_preflight` Redis PING ilə yanaşı `connected_clients/maxclients` və blocked client sayını
+  secret göstərmədən yazır. Bu yoxlama heç bir Redis məlumatını silmir.
 - `DJANGO_ALLOWED_HOSTS` və `CORS_ALLOWED_ORIGINS` dəyərləri environment-dan oxunur. Kodda təhlükəsiz localhost, GitHub Pages və Capacitor default-ları saxlanılıb.
 
 ## Production migration proseduru
