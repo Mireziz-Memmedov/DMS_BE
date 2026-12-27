@@ -3,6 +3,7 @@ import os
 from dotenv import load_dotenv
 import cloudinary
 from datetime import timedelta
+from django.core.exceptions import ImproperlyConfigured
 
 load_dotenv()
 
@@ -15,12 +16,21 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 # SECURITY WARNING: keep the secret key used in production secret!
 SECRET_KEY = os.getenv("SECRET_KEY")
+if not SECRET_KEY or not SECRET_KEY.strip():
+    raise ImproperlyConfigured("SECRET_KEY environment variable is required.")
 # OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = False
 
-ALLOWED_HOSTS = ["*"]
+ALLOWED_HOSTS = [
+    host.strip()
+    for host in os.getenv(
+        "DJANGO_ALLOWED_HOSTS",
+        "dms-be-fr6n.onrender.com,localhost,127.0.0.1",
+    ).split(",")
+    if host.strip()
+]
 
 CSRF_TRUSTED_ORIGINS = [
     "http://127.0.0.1:8000",
@@ -39,6 +49,7 @@ INSTALLED_APPS = [
     "django.contrib.sessions",
     "django.contrib.messages",
     "rest_framework",
+    "rest_framework_simplejwt.token_blacklist",
     "corsheaders",
     "cloudinary",
     "cloudinary_storage",
@@ -58,8 +69,13 @@ MIDDLEWARE = [
 ]
 
 CORS_ALLOWED_ORIGINS = [
-    "https://mireziz-memmedov.github.io",
-    "https://probable-xylophone-4j64jxpgx5j6cjv4w-5500.app.github.dev",
+    origin.strip().rstrip("/")
+    for origin in os.getenv(
+        "CORS_ALLOWED_ORIGINS",
+        "https://mireziz-memmedov.github.io,"
+        "https://localhost,capacitor://localhost",
+    ).split(",")
+    if origin.strip()
 ]
 
 ROOT_URLCONF = "dms.urls"
@@ -96,20 +112,24 @@ DATABASES = {
         "PASSWORD": os.getenv("PGPASSWORD"),
         "PORT": os.getenv("PGPORT"),
         "OPTIONS": {
-            "sslmode": "require",
+            "sslmode": os.getenv("PGSSLMODE") if os.getenv("PGSSLMODE") in ("verify-full","verify-ca") else "require",
+            "channel_binding": os.getenv("PGCHANNELBINDING") or "prefer",
+            "connect_timeout": 8,
+            "application_name": "dms_asgi",
         },
     }
 }
 
 REST_FRAMEWORK = {
+    "DEFAULT_THROTTLE_CLASSES": ["rest_framework.throttling.UserRateThrottle","rest_framework.throttling.ScopedRateThrottle"],
+    "DEFAULT_THROTTLE_RATES": {"user":"450/min","login":"10/min","refresh":"30/min"},
     "DEFAULT_RENDERER_CLASSES": ("rest_framework.renderers.JSONRenderer",),
     "DEFAULT_PARSER_CLASSES": (
-        "rest_framework.parsers.JSONParser",
-        "rest_framework.parsers.MultiPartParser",
+        "users.session_auth.ObjectParser",
         "rest_framework.parsers.FormParser",
     ),
     "DEFAULT_AUTHENTICATION_CLASSES": (
-        "rest_framework_simplejwt.authentication.JWTAuthentication",
+        "users.session_auth.SessionAuthentication",
     ),
     "DEFAULT_PERMISSION_CLASSES": ("rest_framework.permissions.IsAuthenticated",),
 }
@@ -173,17 +193,30 @@ cloudinary.config(
 
 AUTH_USER_MODEL = "users.User"
 
-CHANNEL_LAYERS = {
-    "default": {
-        "BACKEND": "channels.layers.InMemoryChannelLayer",
-    },
-}
+REDIS_URL = os.getenv("REDIS_URL")
+if REDIS_URL:
+    CHANNEL_LAYERS = {
+        "default": {
+            "BACKEND": "channels_redis.core.RedisChannelLayer",
+            "CONFIG": {"hosts": [{"address": REDIS_URL, "socket_connect_timeout": 4,
+                                  "health_check_interval": 30}],
+                       "prefix": "dms:channels", "group_expiry": 86400},
+        },
+    }
+else:
+    # Local/testing fallback. Production multi-worker delivery needs REDIS_URL.
+    CHANNEL_LAYERS = {
+        "default": {
+            "BACKEND": "channels.layers.InMemoryChannelLayer",
+        },
+    }
 
-# CHANNEL_LAYERS = {
-#     "default": {
-#         "BACKEND": "channels_redis.core.RedisChannelLayer",
-#         "CONFIG": {
-#             "hosts": [os.environ["REDIS_URL"]],
-#         },
-#     },
-# }
+DATA_UPLOAD_MAX_MEMORY_SIZE = 256 * 1024
+SESSION_COOKIE_SECURE = True
+CSRF_COOKIE_SECURE = True
+SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_REFERRER_POLICY = "same-origin"
+SIMPLE_JWT = {"ACCESS_TOKEN_LIFETIME": timedelta(minutes=10), "REFRESH_TOKEN_LIFETIME": timedelta(days=7)}
+ALLOW_LEGACY_WS_QUERY = os.environ.get("DMS_LEGACY_WS_QUERY") == "1"
+if REDIS_URL:
+    CACHES = {"default": {"BACKEND": "django.core.cache.backends.redis.RedisCache", "LOCATION": REDIS_URL, "KEY_PREFIX":"dms", "OPTIONS":{"socket_connect_timeout":4, "socket_timeout":4}}}
