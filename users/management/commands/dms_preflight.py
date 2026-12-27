@@ -6,6 +6,53 @@ from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 
 
+def _is_client_limit_error(error):
+    """Classify the known Redis exhaustion case without exposing its details."""
+    return "max number of clients reached" in str(error).lower()
+
+
+def _redis_preflight(url):
+    """PING Redis with one bounded, explicitly closed connection.
+
+    A client-limit error is a controlled degraded-start condition: the login
+    throttle has a local fallback, and allowing Daphne to start lets Render
+    replace the old process that may be holding the exhausted connections.
+    Other Redis failures remain fatal so a misconfigured or unreachable Redis
+    service is never silently accepted.
+    """
+    from redis import Redis
+    from redis.exceptions import RedisError
+
+    client = Redis.from_url(
+        url,
+        max_connections=1,
+        socket_connect_timeout=4,
+        socket_timeout=4,
+        health_check_interval=30,
+    )
+    try:
+        try:
+            if not client.ping():
+                raise RuntimeError("Redis PING failed")
+            try:
+                clients = client.info("clients")
+            except RedisError as error:
+                if _is_client_limit_error(error):
+                    return {}, True
+                clients = {}
+            return clients, False
+        except RedisError as error:
+            if _is_client_limit_error(error):
+                return {}, True
+            raise
+    finally:
+        # Do not leave the preflight connection behind in the service process.
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
 class Command(BaseCommand):
     help = "Check a known PostgreSQL target, migration graph, locks and Redis without applying changes."
 
@@ -80,15 +127,16 @@ class Command(BaseCommand):
         if not options["local"]:
             if not settings.REDIS_URL:
                 raise CommandError("Redis missing.")
-            from redis import Redis
-            with Redis.from_url(settings.REDIS_URL, socket_connect_timeout=4, socket_timeout=4) as client:
-                if not client.ping():
-                    raise CommandError("Redis PING failed.")
-                try:
-                    clients = client.info("clients")
-                except Exception:
-                    clients = {}
-            if clients:
+            try:
+                clients, degraded = _redis_preflight(settings.REDIS_URL)
+            except Exception:
+                raise CommandError("Database or Redis verification failed. Check service connectivity privately.") from None
+            if degraded:
+                self.stdout.write(
+                    "Redis preflight degraded: client limit reached; "
+                    "local login rate-limit fallback remains active."
+                )
+            elif clients:
                 self.stdout.write(
                     "Redis PING OK. Clients: "
                     f"{clients.get('connected_clients', 'unknown')} / "

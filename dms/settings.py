@@ -210,8 +210,11 @@ REDIS_URL = os.getenv("REDIS_URL")
 # pools on the existing Redis service.
 REDIS_CACHE_URL = os.getenv("REDIS_CACHE_URL") or REDIS_URL
 REDIS_CHANNELS_URL = os.getenv("REDIS_CHANNELS_URL") or REDIS_URL
-REDIS_CACHE_MAX_CONNECTIONS = _bounded_int("REDIS_CACHE_MAX_CONNECTIONS", 4, maximum=32)
-REDIS_CHANNELS_MAX_CONNECTIONS = _bounded_int("REDIS_CHANNELS_MAX_CONNECTIONS", 8, maximum=32)
+# Keep the default aggregate budget conservative for the existing Redis plan.
+# Operators can raise these explicitly after checking maxclients and process
+# count; the old defaults could allow 12 clients from one Daphne process.
+REDIS_CACHE_MAX_CONNECTIONS = _bounded_int("REDIS_CACHE_MAX_CONNECTIONS", 2, maximum=32)
+REDIS_CHANNELS_MAX_CONNECTIONS = _bounded_int("REDIS_CHANNELS_MAX_CONNECTIONS", 4, maximum=32)
 REDIS_CACHE_BLOCKING_TIMEOUT = _bounded_int("REDIS_CACHE_BLOCKING_TIMEOUT", 1, maximum=30)
 REDIS_CHANNELS_SOCKET_TIMEOUT = _bounded_int("REDIS_CHANNELS_SOCKET_TIMEOUT", 15, maximum=60)
 
