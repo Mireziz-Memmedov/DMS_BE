@@ -1,13 +1,19 @@
-from .session_auth import SessionSocket
 import json
+import logging
+import time
 
 from django.utils import timezone
-from django.db import IntegrityError, transaction
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncWebsocketConsumer
+from redis.exceptions import RedisError
 
-from .models import Conversation, Message, ConversationState
+from .delivery import Rejected, persist_text
+from .models import Conversation, Message
+from .push import fanout
 from .serializers import MessageSerializer
+from .session_auth import SessionSocket
+
+logger = logging.getLogger(__name__)
 
 
 class ChatConsumer(SessionSocket, AsyncWebsocketConsumer):
@@ -43,22 +49,13 @@ class ChatConsumer(SessionSocket, AsyncWebsocketConsumer):
         else:
             await self.accept()
 
-        await self.update_last_seen()
-
+        self.last_presence = 0
     # =========================================================
     # DISCONNECT
     # =========================================================
 
     async def disconnect(self, close_code):
-        await self.unsubscribe_session()
-
-        if hasattr(self, "room_group_name"):
-
-            await self.channel_layer.group_discard(
-                self.room_group_name,
-                self.channel_name,
-            )
-
+        await self.leave_groups(close_code, getattr(self, "room_group_name", None))
     # =========================================================
     # RECEIVE
     # =========================================================
@@ -80,16 +77,13 @@ class ChatConsumer(SessionSocket, AsyncWebsocketConsumer):
         # PRESENCE
         # =====================================================
 
-        if message_type == "presence":
-
-            await self.update_last_seen()
-
+        if message_type in ("ping", "presence"):
+            if message_type == "ping":
+                await self.send(text_data='{"type":"pong"}')
+            if time.monotonic() - self.last_presence > 25:
+                self.last_presence = time.monotonic()
+                await self.update_last_seen()
             return
-
-        # =====================================================
-        # CHAT MESSAGE
-        # =====================================================
-
         if message_type not in (None, "message"):
             return
 
@@ -123,32 +117,26 @@ class ChatConsumer(SessionSocket, AsyncWebsocketConsumer):
             except (TypeError, ValueError, OverflowError):
                 return
 
-        self.is_new = False
-        message = await self.create_message(
-            message_text,
-            client_id,
-            reply_to_id,
-        )
-
-        if message is None:
+        try:
+            message, created, payload = await self.create_message(message_text, client_id, reply_to_id)
+        except Rejected as exc:
+            if data.get("ack") is True:
+                await self.send(text_data=json.dumps({"event": "message_rejected",
+                    "status": exc.status, "client_id": client_id}))
             return
 
-        if not self.is_new:
-            await self.chat_message({"message":message})
+        # The database commit is the acknowledgement. Redis delivery and
+        # notifications are independent and must not hold up this response.
+        await self.send(text_data=json.dumps({"event": "message_ack", "message": payload}))
+        if not created:
             return
-        await self.update_last_seen()
-
-        await self.channel_layer.group_send(
-            self.room_group_name,
-            {
-                "type": "chat_message",
-                "message": message,
-            },
-        )
-
-    # =========================================================
-    # CHAT MESSAGE EVENT
-    # =========================================================
+        try:
+            await self.channel_layer.group_send(self.room_group_name, {
+                "type": "chat_message", "message": payload, "except_channel": self.channel_name,
+            })
+        except (RedisError, OSError):
+            logger.warning("Chat broadcast unavailable after commit")
+        await database_sync_to_async(fanout)(message, True)
 
     @database_sync_to_async
     def visible(self, pk):
@@ -157,6 +145,8 @@ class ChatConsumer(SessionSocket, AsyncWebsocketConsumer):
         ).exclude(hidden_for_users__user=self.user).exists()
 
     async def chat_message(self, event):
+        if event.get("except_channel") == self.channel_name:
+            return
         if not await self.visible(event["message"]["id"]):
             return
 
@@ -228,78 +218,5 @@ class ChatConsumer(SessionSocket, AsyncWebsocketConsumer):
 
     @database_sync_to_async
     def create_message(self, content, client_id=None, reply_to_id=None):
-
-        conversation = Conversation.objects.filter(id=self.conversation_id, participants=self.user, participants__is_active=True).first()
-        if not conversation:
-            return None
-
-        user = self.scope["user"]
-
-        # =====================================================
-        # IDEMPOTENCY
-        # =====================================================
-
-        if client_id:
-
-            existing_message = (
-                Message.objects.select_related("sender")
-                .filter(
-                    conversation=conversation,
-                    sender=user,
-                    client_id=client_id,
-                )
-                .first()
-            )
-
-            if existing_message:
-
-                return self.serialize_message(existing_message)
-
-            if Message.objects.filter(client_id=client_id).exists():
-                return None
-
-        # =====================================================
-        # CREATE MESSAGE
-        # =====================================================
-
-        reply_to = None
-        if reply_to_id is not None:
-            reply_to = Message.objects.filter(
-                id=reply_to_id, conversation=conversation, deleted_for_everyone=False
-            ).exclude(hidden_for_users__user=user).first()
-            if not reply_to:
-                return None
-
-        try:
-            with transaction.atomic():
-                message = Message.objects.create(
-                    conversation=conversation,
-                    sender=user,
-                    content=content,
-                    client_id=client_id,
-                    reply_to=reply_to,
-                )
-        except IntegrityError:
-            if client_id:
-                existing_message = Message.objects.filter(
-                    conversation=conversation, sender=user, client_id=client_id
-                ).first()
-                if existing_message:
-                    return self.serialize_message(existing_message)
-            return None
-
-        ConversationState.objects.filter(conversation=conversation,is_hidden=True).update(is_hidden=False)
-        conversation.save()
-        self.is_new = True
-        from .push import fanout
-        fanout(message,True)
-
-        return self.serialize_message(message)
-
-    # =========================================================
-    # SERIALIZE MESSAGE
-    # =========================================================
-
-    def serialize_message(self, message):
-
-        return dict(MessageSerializer(message).data)
+        message, created = persist_text(self.user, self.conversation_id, content, client_id, reply_to_id)
+        return message, created, dict(MessageSerializer(message, context={"fresh": created}).data)

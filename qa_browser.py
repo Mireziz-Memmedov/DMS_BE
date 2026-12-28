@@ -1,7 +1,9 @@
 """Serve isolated QA accounts, database and bundled web assets on loopback."""
 import os
 import secrets
+import socket
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from threading import Thread
@@ -47,12 +49,32 @@ def run_browser(port=None, password=None):
             settings.DATABASES = {"default": {
                 "ENGINE":"django.db.backends.postgresql", "HOST":"127.0.0.1",
                 "PORT":port, "USER":"dmsqa", "PASSWORD":password, "NAME":"postgres",
-                "OPTIONS":{"connect_timeout":5}
+                "CONN_HEALTH_CHECKS":True, "DISABLE_SERVER_SIDE_CURSORS":True,
+                "OPTIONS":{"connect_timeout":5,"pool":settings.DB_POOL}
             }}
         else:
             settings.DATABASES["default"]["NAME"] = str(Path(tmp) / "qa.sqlite3")
             settings.DATABASES["default"]["OPTIONS"] = {"transaction_mode":"IMMEDIATE","timeout":15}
         settings.CORS_ALLOWED_ORIGINS = [origin]
+        failed_redis = "--redis-down" in sys.argv
+        if failed_redis:
+            # Reserve a loopback port without listening. No external Redis or data.
+            reserved = socket.socket()
+            reserved.bind(("127.0.0.1", 0))
+            url = f"redis://127.0.0.1:{reserved.getsockname()[1]}"
+            settings.CHANNEL_LAYERS = {"default": {
+                "BACKEND": "dms.pools.QueuedChannelLayer",
+                "CONFIG": {"hosts": [{"address": url, "max_connections": 4,
+                                      "socket_connect_timeout": 0.3}]},
+            }}
+            settings.CACHES["default"] = {
+                "BACKEND": "django.core.cache.backends.redis.RedisCache", "LOCATION": url,
+                "OPTIONS": {"pool_class": "dms.pools.SharedCachePool", "max_connections": 2,
+                            "socket_connect_timeout": 0.3, "timeout": 1},
+            }
+        if "--delivery" in sys.argv:
+            from datetime import timedelta
+            settings.SIMPLE_JWT = {**settings.SIMPLE_JWT, "ACCESS_TOKEN_LIFETIME":timedelta(seconds=50)}
         import django
         django.setup()
         from django.core.management import call_command
@@ -65,12 +87,16 @@ def run_browser(port=None, password=None):
         a, b, c = [User.objects.create_user(username=x, password=pw, first_name=x) for x in ("Leyla","Murad","Aysel")]
         for peer in [b,c]:
             Conversation.objects.create().participants.add(a,peer)
-        http = ThreadingHTTPServer(("127.0.0.1",18764), Static)
+        class AssetServer(ThreadingHTTPServer):
+            request_queue_size = 128
+        http = AssetServer(("127.0.0.1",18764), Static)
         Thread(target=http.serve_forever,daemon=True).start()
         result = []
         def test():
             try:
-                result.append(subprocess.run(["node","tests/browser.cjs"], cwd=web.parent, timeout=150,
+                suite = "delivery" if "--delivery" in sys.argv or failed_redis else "browser"
+                args = ["--redis-down"] if failed_redis else []
+                result.append(subprocess.run(["node",f"tests/{suite}.cjs",*args], cwd=web.parent, timeout=300,
                     env={**os.environ, "DMS_QA_PASSWORD":pw}).returncode)
             finally:
                 reactor.callFromThread(reactor.stop)

@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 from django.db.models import Count, Prefetch, Exists, OuterRef, Q
@@ -10,6 +11,8 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework_simplejwt.views import TokenObtainPairView
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
+from redis.exceptions import RedisError
+from .delivery import Rejected, persist_text
 from .models import (
     PushDevice, UserNotificationPreference, User, Conversation, Message, MessageReaction, HiddenMessage, ConversationState, MessageReceipt, DeviceReceipt,
 )
@@ -46,6 +49,17 @@ def conversations(request):
 
     user = request.user
     state = ConversationState.objects.filter(user=user, conversation=OuterRef("pk"))
+    if "id" in request.GET:
+        key = request.GET["id"]
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", key) or int(key) >= 2**63:
+            return Response(status=400)
+        rooms = user.conversations.filter(pk=int(key)).filter(~Exists(state.filter(is_hidden=True))).annotate(
+            is_muted=Exists(state.filter(is_muted=True))
+        ).prefetch_related("participants")
+        from .serializers import UserSerializer
+        return Response([{"id": room.pk, "is_muted": room.is_muted,
+                          "participants": UserSerializer(room.participants.all(), many=True).data}
+                         for room in rooms])
     visible = Message.objects.exclude(hidden_for_users__user=user).select_related("sender").prefetch_related("reactions", "receipts")
     unread = Message.objects.filter(conversation=OuterRef("pk"), is_read=False).exclude(sender=user).exclude(hidden_for_users__user=user).order_by().values("conversation").annotate(n=Count("pk")).values("n")
     conversations = user.conversations.filter(~Exists(state.filter(is_hidden=True))).annotate(
@@ -69,20 +83,22 @@ def messages(request, conversation_id):
     hidden_ids = HiddenMessage.objects.filter(user=request.user).values("message_id")
     messages_queryset = Message.objects.filter(conversation=conversation).exclude(id__in=hidden_ids)
 
-    before = request.GET.get("before")
-
-    if before:
-
-        if not before.isascii() or not before.isdecimal() or len(before) > 18:
+    before, after = request.GET.get("before"), request.GET.get("after")
+    if before is not None and after is not None:
+        return Response(status=400)
+    for cursor in (before, after):
+        if cursor is not None and (len(cursor) > 19 or not cursor.isascii()
+                                  or not cursor.isdecimal() or int(cursor) >= 2**63):
             return Response(status=400)
-        messages_queryset = messages_queryset.filter(id__lt=int(before))
-
-    messages = list(messages_queryset.select_related("sender").prefetch_related("reactions","receipts").order_by("-id")[:20])
-
-    messages.reverse()
-
-    serializer = MessageSerializer(messages, many=True)
-
+    qs = messages_queryset.select_related("sender").prefetch_related("reactions", "receipts")
+    if after is not None:
+        page = list(qs.filter(pk__gt=int(after)).order_by("pk")[:100])
+    else:
+        if before is not None:
+            qs = qs.filter(pk__lt=int(before))
+        page = list(qs.order_by("-pk")[:20])
+        page.reverse()
+    serializer = MessageSerializer(page, many=True)
     return Response(serializer.data)
 
 
@@ -133,13 +149,6 @@ def create_message(request, conversation_id):
     if not content:
         return Response({"detail": "Mesaj boş ola bilməz."}, status=400)
 
-    conversation = Conversation.objects.filter(
-        id=conversation_id, participants=request.user
-    ).first()
-
-    if not conversation:
-        return Response({"detail": "Söhbət tapılmadı."}, status=404)
-
     client_id = request.data.get("client_id")
 
     if client_id is not None:
@@ -151,82 +160,19 @@ def create_message(request, conversation_id):
         elif len(client_id) > 100:
             return Response({"detail": "Mesaj identifikatoru düzgün deyil."}, status=400)
 
-    reply_to = None
-    reply_to_id = request.data.get("reply_to")
-    if reply_to_id is not None:
-        try:
-            reply_to_id = int(reply_to_id)
-        except (TypeError, ValueError, OverflowError):
-            return Response({"detail": "Cavab verilən mesaj düzgün deyil."}, status=400)
-        reply_to = Message.objects.filter(
-            id=reply_to_id, conversation=conversation, deleted_for_everyone=False
-        ).exclude(hidden_for_users__user=request.user).first()
-        if not reply_to:
-            return Response({"detail": "Cavab verilən mesaj tapılmadı."}, status=404)
-
-    # =========================
-    # IDEMPOTENCY
-    # =========================
-
-    if client_id:
-
-        existing_message = Message.objects.filter(
-            client_id=client_id,
-            conversation=conversation,
-            sender=request.user,
-        ).first()
-
-        if existing_message:
-            if existing_message.hidden_for_users.filter(user=request.user).exists():
-                return Response(status=409)
-            serializer = MessageSerializer(existing_message)
-
-            return Response(serializer.data, status=200)
-
-        # client_id is globally unique for backwards compatibility. Never return
-        # an existing message belonging to another sender or conversation.
-        if Message.objects.filter(client_id=client_id).exists():
-            return Response(
-                {"detail": "Mesaj identifikatoru artıq istifadə olunub."},
-                status=409,
-            )
-
-    # =========================
-    # CREATE MESSAGE
-    # =========================
-
+    reply_id = request.data.get("reply_to")
+    if reply_id is not None:
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", str(reply_id)) or int(reply_id) >= 2**63:
+            return Response(status=400)
+        reply_id = int(reply_id)
     try:
-        with transaction.atomic():
-            message = Message.objects.create(
-                conversation=conversation,
-                sender=request.user,
-                content=content,
-                client_id=client_id,
-                reply_to=reply_to,
-            )
-    except IntegrityError:
-        # A concurrent retry may win the unique client_id race. Return it only
-        # when it belongs to this authenticated sender and conversation.
-        if client_id:
-            existing_message = Message.objects.filter(
-                client_id=client_id,
-                conversation=conversation,
-                sender=request.user,
-            ).first()
-            if existing_message and not existing_message.hidden_for_users.filter(user=request.user).exists():
-                return Response(MessageSerializer(existing_message).data, status=200)
-
-            return Response(
-                {"detail": "Mesaj identifikatoru artıq istifadə olunub."},
-                status=409,
-            )
-        raise
-
-    conversation.save(update_fields=["updated_at"])
-    serializer = MessageSerializer(message)
-    _publish_message(message, "message_created")
-
-    return Response(serializer.data, status=201)
+        message, created = persist_text(request.user, conversation_id, content, client_id, reply_id)
+    except Rejected as exc:
+        return Response(status=exc.status)
+    if created:
+        _publish_message(message, "message_created")
+    return Response(MessageSerializer(message, context={"fresh": created}).data,
+                    status=201 if created else 200)
 
 
 def _message_for_participant(message_id, user):
@@ -235,18 +181,25 @@ def _message_for_participant(message_id, user):
     ).exclude(hidden_for_users__user=user).first()
 
 
+def _broadcast(conversation_id, event):
+    # The DB event is already durable. Receipts and hides can be reconciled
+    # through authorized history when a socket subscriber is unavailable.
+    try:
+        async_to_sync(get_channel_layer().group_send)(f"chat_{conversation_id}", event)
+    except (RedisError, OSError):
+        logging.getLogger(__name__).warning("Chat event unavailable after commit")
+
+
 def _publish_message(message, event="message"):
-    channel_layer = get_channel_layer()
-    if channel_layer is None:
-        return
     from .push import fanout
-    if event == "message_created":
+    if event == "message_created" and (message.forwarded_from_id or message.message_type == "call"):
         ConversationState.objects.filter(conversation_id=message.conversation_id,is_hidden=True).update(is_hidden=False)
-    transaction.on_commit(lambda: async_to_sync(channel_layer.group_send)(
-        f"chat_{message.conversation_id}",
-        {"type": "chat_event", "event": event, "message": MessageSerializer(message).data},
-    ))
-    transaction.on_commit(lambda: fanout(message,event=="message_created"))
+    transaction.on_commit(lambda: _broadcast(
+        message.conversation_id,
+        {"type": "chat_event", "event": event,
+         "message": MessageSerializer(message, context={"fresh":event == "message_created"}).data},
+    ), robust=True)
+    transaction.on_commit(lambda: fanout(message,event=="message_created"), robust=True)
 
 
 @api_view(["POST"])
@@ -278,9 +231,9 @@ def delete_message(request, message_id):
     scope = request.data.get("scope")
     if scope == "me":
         HiddenMessage.objects.get_or_create(message=message, user=request.user)
-        async_to_sync(get_channel_layer().group_send)(f"chat_{message.conversation_id}", {
+        transaction.on_commit(lambda: _broadcast(message.conversation_id, {
             "type": "chat_event", "event": "message_hidden", "user_id": request.user.pk, "message_id": message.pk
-        })
+        }))
         return Response(status=204)
     if scope == "everyone":
         if message.sender_id != request.user.id:
@@ -420,7 +373,7 @@ def mark_messages_read(request, conversation_id):
     event = {"type":"chat_event", "event":"messages_read" if read else "messages_delivered",
              "reader_id":user.pk, "message_ids":accepted, "at":now.isoformat()}
     if accepted:
-        async_to_sync(get_channel_layer().group_send)(f"chat_{conversation_id}",event)
+        _broadcast(conversation_id, event)
     return Response({"message_ids":accepted})
 
 @api_view(["GET"])

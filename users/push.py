@@ -1,4 +1,6 @@
 import json
+import logging
+from redis.exceptions import RedisError
 import os
 import time
 from urllib.parse import urlsplit
@@ -261,9 +263,12 @@ def enqueue(*args):
 
 def fanout(message, created):
     for user_id in message.conversation.participants.values_list("pk",flat=True):
-        async_to_sync(get_channel_layer().group_send)(f"user_{user_id}", {
-            "type":"inbox", "conversation_id":message.conversation_id
-        })
+        try:
+            async_to_sync(get_channel_layer().group_send)(f"user_{user_id}", {
+                "type":"inbox", "conversation_id":message.conversation_id, "message_id":message.pk
+            })
+        except (RedisError, OSError):
+            logging.getLogger(__name__).warning("Inbox broadcast unavailable after commit")
         if created and message.message_type == "text" and user_id != message.sender_id:
             enqueue(user_id, message.sender.get_full_name() or message.sender.username,
                     message.content, f"message-{message.pk}",message.conversation_id)

@@ -1,5 +1,6 @@
 """Read-only deployment checks. Never emit a DSN or server error text."""
 import re
+from time import perf_counter
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from django.db import connection
@@ -83,11 +84,15 @@ class Command(BaseCommand):
     def check_target(self, options):
         from django.db import transaction
         from django.db.migrations.operations import AddField, AddIndex, CreateModel, AddConstraint
+        started = perf_counter()
+        connection.ensure_connection()
+        connected = perf_counter()
         with transaction.atomic(), connection.cursor() as cur:
             cur.execute("SET TRANSACTION READ ONLY")
             cur.execute("SET LOCAL statement_timeout = '8s'")
             cur.execute("SELECT current_database(), pg_is_in_recovery(), pg_total_relation_size('public.users_message')")
             db, replica, size = cur.fetchone()
+            first_query = perf_counter()
             if db != options["database_name"] or replica:
                 raise CommandError("Database name or primary role mismatch.")
             cur.execute("SELECT count(*) FROM pg_locks WHERE relation = 'public.users_message'::regclass AND pid <> pg_backend_pid() AND (NOT granted OR mode NOT IN ('AccessShareLock', 'RowShareLock'))")
@@ -124,11 +129,18 @@ class Command(BaseCommand):
                     if isinstance(op, CreateModel) and migration.app_label + "_" + op.name.lower() in existing:
                         raise CommandError("An unrecorded table already exists.")
             self.stdout.write(f"PostgreSQL OK. Message table {size} bytes. Pending: {len(plan)}")
+            self.stdout.write(
+                f"PostgreSQL acquire {(connected-started)*1000:.0f} ms, "
+                f"read-only transaction and initial query {(first_query-connected)*1000:.0f} ms, "
+                f"schema audit {(perf_counter()-first_query)*1000:.0f} ms"
+            )
         if not options["local"]:
             if not settings.REDIS_URL:
                 raise CommandError("Redis missing.")
             try:
+                started = perf_counter()
                 clients, degraded = _redis_preflight(settings.REDIS_URL)
+                self.stdout.write(f"Redis check {(perf_counter()-started)*1000:.0f} ms")
             except Exception:
                 raise CommandError("Database or Redis verification failed. Check service connectivity privately.") from None
             if degraded:

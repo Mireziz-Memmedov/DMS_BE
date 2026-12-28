@@ -103,6 +103,7 @@ ASGI_APPLICATION = "dms.asgi.application"
 # https://docs.djangoproject.com/en/6.1/ref/settings/#databases
 
 
+DB_POOL = {"min_size": 0, "max_size": 4, "timeout": 10, "max_idle": 60, "max_waiting": 32}
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.postgresql",
@@ -111,7 +112,10 @@ DATABASES = {
         "HOST": os.getenv("PGHOST"),
         "PASSWORD": os.getenv("PGPASSWORD"),
         "PORT": os.getenv("PGPORT"),
+        "CONN_HEALTH_CHECKS": True,
+        "DISABLE_SERVER_SIDE_CURSORS": True,
         "OPTIONS": {
+            "pool": DB_POOL,
             "sslmode": os.getenv("PGSSLMODE") if os.getenv("PGSSLMODE") in ("verify-full","verify-ca") else "require",
             "channel_binding": os.getenv("PGCHANNELBINDING") or "prefer",
             "connect_timeout": 8,
@@ -221,7 +225,7 @@ REDIS_CHANNELS_SOCKET_TIMEOUT = _bounded_int("REDIS_CHANNELS_SOCKET_TIMEOUT", 15
 if REDIS_CHANNELS_URL:
     CHANNEL_LAYERS = {
         "default": {
-            "BACKEND": "channels_redis.core.RedisChannelLayer",
+            "BACKEND": "dms.pools.QueuedChannelLayer",
             "CONFIG": {"hosts": [{"address": REDIS_CHANNELS_URL,
                                   "max_connections": REDIS_CHANNELS_MAX_CONNECTIONS,
                                   "socket_connect_timeout": 4,
@@ -267,7 +271,7 @@ if REDIS_CACHE_URL:
         "LOCATION": REDIS_CACHE_URL,
         "KEY_PREFIX": "dms",
         "OPTIONS": {
-            "pool_class": "redis.BlockingConnectionPool",
+            "pool_class": "dms.pools.SharedCachePool",
             "max_connections": REDIS_CACHE_MAX_CONNECTIONS,
             "timeout": REDIS_CACHE_BLOCKING_TIMEOUT,
             "socket_connect_timeout": 4,

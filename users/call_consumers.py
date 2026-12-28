@@ -46,14 +46,7 @@ class CallConsumer(SessionSocket, AsyncWebsocketConsumer):
     # =========================================================
 
     async def disconnect(self, close_code):
-        await self.unsubscribe_session()
-
-        if hasattr(self, "user_group_name"):
-
-            await self.channel_layer.group_discard(
-                self.user_group_name,
-                self.channel_name,
-            )
+        await self.leave_groups(close_code, getattr(self, "user_group_name", None))
 
     # =========================================================
     # RECEIVE
@@ -71,6 +64,9 @@ class CallConsumer(SessionSocket, AsyncWebsocketConsumer):
             return
 
         message_type = data.get("type")
+        if message_type == "ping":
+            await self.send(text_data='{"type":"pong"}')
+            return
 
         call_types = {
             "call_offer",
@@ -220,7 +216,8 @@ class CallConsumer(SessionSocket, AsyncWebsocketConsumer):
             await self.notify_incoming_call(target_user_id, conversation_id, signal["call_id"])
 
     async def inbox(self, event):
-        await self.send(text_data=json.dumps({"type":"inbox","conversation_id":event["conversation_id"]}))
+        await self.send(text_data=json.dumps({"type":"inbox","conversation_id":event["conversation_id"],
+                                             "message_id":event.get("message_id")}))
 
     async def call_signal(self, event):
 

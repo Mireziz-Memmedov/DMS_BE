@@ -81,13 +81,19 @@ class MessageSerializer(serializers.ModelSerializer):
         return bool(obj.forwarded_from_id)
 
     def get_read_at(self, obj):
+        if self.context.get("fresh"):
+            return None
         return next((r.read_at.isoformat() for r in obj.receipts.all() if r.read_at), None)
 
     def get_delivered_at(self, obj):
+        if self.context.get("fresh"):
+            return None
         return next((r.delivered_at.isoformat() for r in obj.receipts.all() if r.delivered_at), None)
 
 
     def get_reactions(self, obj):
+        if self.context.get("fresh"):
+            return []
         return [
             {"emoji": reaction.emoji, "user_id": reaction.user_id}
             for reaction in obj.reactions.all()
